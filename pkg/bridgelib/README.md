@@ -272,6 +272,25 @@ The `BridgeConfig` structure provides comprehensive configuration:
 | ChatBridge               | Enable text chat bridging                          |
 | Mode                     | Bridge mode (constant, manual, auto)               |
 | Version                  | Bridge version                                     |
+| DiscordBitrate           | Opus bitrate (bit/s) for audio sent to Discord; 0 = encoder default (~51 kbps) |
+| MumbleBitrate            | Bitrate (bit/s) for audio sent to Mumble; 0 = gumble default (~32 kbps) |
+
+### Tier controls
+
+Consumers that offer different service levels (e.g. a free tier) can use:
+
+- `DiscordBitrate` / `MumbleBitrate` to limit outbound audio quality per bridge.
+- `SendChatMessage(msg string) error` to post a notice to both the Discord voice channel's
+  text chat (honoring `DiscordTextMode`) and the bridge's Mumble channel (unless
+  `MumbleDisableText`). Returns `ErrBridgeStopped` / `ErrBridgeNotConnected` when it
+  cannot send. Blocks up to ~2s; rate-limit repeated notices.
+- `SetAudioPaused(bool)` / `IsAudioPaused()` to stop forwarding audio in both directions
+  while staying connected (user tracking, events and text chat keep working). Input
+  buffers keep draining so nothing stale plays on resume. The setting persists across
+  reconnects until changed.
+
+Enforcing a limit (e.g. a maximum number of connected users) is left to the consumer:
+read `GetDetailedStatus()` on the user join/leave events and pause/announce as needed.
 
 ## Performance Considerations
 

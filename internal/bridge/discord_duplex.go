@@ -99,6 +99,10 @@ func (dd *DiscordDuplex) toDiscordOpusMixer(ctx context.Context, opusBuffer chan
 		OnError("NewEncoder Error", err)
 		panic(err)
 	}
+	if bitrate := dd.Bridge.BridgeConfig.DiscordBitrate; bitrate > 0 {
+		opusEncoder.SetBitrate(bitrate)
+		dd.Bridge.Logger.Info("DISCORD_MIXER_OPUS", fmt.Sprintf("Opus bitrate to Discord set to %d bit/s", bitrate))
+	}
 
 	dd.discordMixerSleepTick.Start(10 * time.Millisecond)
 
@@ -119,6 +123,11 @@ func (dd *DiscordDuplex) toDiscordOpusMixer(ctx context.Context, opusBuffer chan
 		// Mix one 10ms chunk directly from Mumble streams
 		chunk, streamingCount := dd.Bridge.MumbleStream.MixOneChunk()
 		promMumbleStreaming.Set(float64(streamingCount))
+
+		// While paused, keep draining Mumble streams but forward nothing.
+		if dd.Bridge.IsAudioPaused() {
+			chunk = nil
+		}
 
 		if chunk != nil {
 			noDataTicks = 0
@@ -561,6 +570,10 @@ func (dd *DiscordDuplex) fromDiscordMixer(ctx context.Context, toMumble chan<- g
 
 		promTimerDiscordMixer.Observe(float64(dd.discordReceiveSleepTick.SleepNextTarget(ctx, false)))
 
+		// While paused, per-SSRC buffers are still drained (below) so no stale
+		// audio is played on resume, but nothing is mixed or sent to Mumble.
+		paused := dd.Bridge.IsAudioPaused()
+
 		dd.discordMutex.Lock()
 
 		sendAudio = false
@@ -572,11 +585,13 @@ func (dd *DiscordDuplex) fromDiscordMixer(ctx context.Context, toMumble chan<- g
 			bufferLength := len(dd.fromDiscordMap[i].pcm)
 			isStreaming := dd.fromDiscordMap[i].streaming
 			if (bufferLength > 0 && isStreaming) || (bufferLength > dd.Bridge.BridgeConfig.MumbleStartStreamCount && !isStreaming) {
-				if !toMumbleStreaming {
-					speakingStart = time.Now()
-					toMumbleStreaming = true
+				if !paused {
+					if !toMumbleStreaming {
+						speakingStart = time.Now()
+						toMumbleStreaming = true
+					}
+					sendAudio = true
 				}
-				sendAudio = true
 
 				if !isStreaming {
 					x := dd.fromDiscordMap[i]
@@ -586,7 +601,9 @@ func (dd *DiscordDuplex) fromDiscordMixer(ctx context.Context, toMumble chan<- g
 
 				streamingCount++
 				x1 := (<-dd.fromDiscordMap[i].pcm)
-				internalMixerArr = append(internalMixerArr, x1)
+				if !paused {
+					internalMixerArr = append(internalMixerArr, x1)
+				}
 			} else if dd.fromDiscordMap[i].streaming {
 				x := dd.fromDiscordMap[i]
 				x.streaming = false

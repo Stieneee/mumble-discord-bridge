@@ -21,7 +21,7 @@ Key features of the new architecture:
 Mumble Discord Bridge can be hosted on any server or computer and ships in a Docker container for convenience.
 
 For those looking for SaaS solution take a look at [patchcord.io](https://patchcord.io).
-patchcord.io offers a free tier for those who want to try out Mumble Discord Bridge, and paid tiers for those who want to handle larger communities.
+patchcord.io offers an always-on free bridge for small groups (up to 5 people), and paid plans with full audio quality for larger communities.
 
 ## Usage
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stieneee/gumble/gumble"
@@ -84,6 +85,10 @@ type BridgeConfig struct { //nolint:revive // API consistency: keeping Bridge pr
 	// The discord text mode, channel, user, disabled
 	DiscordTextMode string
 
+	// Target Opus bitrate (bits/s) for audio sent to Discord. 0 keeps the
+	// encoder default (~51 kbps for 48 kHz mono, 20 ms frames).
+	DiscordBitrate int
+
 	// Respond to discord commands
 	DiscordCommand bool
 
@@ -129,6 +134,11 @@ type BridgeState struct { //nolint:revive // API consistency: keeping Bridge pre
 	// Individual connection states
 	DiscordConnected bool
 	MumbleConnected  bool
+
+	// audioPaused suppresses audio forwarding in both directions while the
+	// bridge stays connected. See SetAudioPaused. Lock-free; persists across
+	// StartBridge/StopBridge cycles.
+	audioPaused atomic.Bool
 
 	// The bridge mode constant, auto, manual. Default is constant.
 	Mode BridgeMode
@@ -579,74 +589,83 @@ func (b *BridgeState) sendPresenceAnnouncement() {
 			msg = "Bridge connected."
 		}
 
-		var client *gumble.Client
-		if b.MumbleConnectionManager != nil {
-			client = b.MumbleConnectionManager.GetClient()
-		}
-		if client != nil {
-			done := make(chan bool, 1)
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						b.Logger.Error("BRIDGE", fmt.Sprintf("Panic in presence announcement to Mumble: %v", r))
-					}
-					select {
-					case done <- true:
-					default:
-					}
-				}()
-				client.Do(func() {
-					if client.Self != nil && client.Self.Channel != nil {
-						client.Self.Channel.Send(msg, false)
-					}
-				})
-			}()
-
-			select {
-			case <-done:
-				b.Logger.Debug("BRIDGE", "Sent presence announcement to Mumble")
-			case <-time.After(2 * time.Second):
-				b.Logger.Warn("BRIDGE", "Timeout sending presence announcement to Mumble")
-			}
-		}
+		b.mumbleSendChannelMessage(msg, "presence announcement")
 	}
 }
 
 // sendDisconnectAnnouncement sends "Bridge disconnected." to both Discord and Mumble.
 // Called before teardown while connections are still active.
 func (b *BridgeState) sendDisconnectAnnouncement() {
-	b.discordSendMessage("Bridge disconnected.")
+	b.SendAnnouncement("Bridge disconnected.")
+}
+
+// SendAnnouncement sends a bridge notice to the Discord side (honoring
+// DiscordTextMode) and to the bridge's Mumble channel (unless
+// MumbleDisableText). It blocks for at most ~2s on the Mumble side and must
+// not be called with BridgeMutex, MumbleUsersMutex or DiscordUsersMutex held.
+func (b *BridgeState) SendAnnouncement(msg string) {
+	b.discordSendMessage(msg)
 
 	if !b.BridgeConfig.MumbleDisableText {
-		var client *gumble.Client
-		if b.MumbleConnectionManager != nil {
-			client = b.MumbleConnectionManager.GetClient()
-		}
-		if client != nil {
-			done := make(chan bool, 1)
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						b.Logger.Error("BRIDGE", fmt.Sprintf("Panic in disconnect announcement to Mumble: %v", r))
-					}
-					select {
-					case done <- true:
-					default:
-					}
-				}()
-				client.Do(func() {
-					client.Self.Channel.Send("Bridge disconnected.", false)
-				})
-			}()
+		b.mumbleSendChannelMessage(msg, "announcement")
+	}
+}
 
-			select {
-			case <-done:
-				b.Logger.Debug("BRIDGE", "Sent disconnect announcement to Mumble")
-			case <-time.After(2 * time.Second):
-				b.Logger.Warn("BRIDGE", "Timeout sending disconnect announcement to Mumble")
+// mumbleSendChannelMessage sends msg to the Mumble channel the bot is in, if
+// connected. It waits up to 2s for gumble to process the send. what is only
+// used for logging.
+func (b *BridgeState) mumbleSendChannelMessage(msg, what string) {
+	var client *gumble.Client
+	if b.MumbleConnectionManager != nil {
+		client = b.MumbleConnectionManager.GetClient()
+	}
+	if client == nil {
+		return
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				b.Logger.Error("BRIDGE", fmt.Sprintf("Panic sending %s to Mumble: %v", what, r))
 			}
+			select {
+			case done <- true:
+			default:
+			}
+		}()
+		client.Do(func() {
+			if client.Self != nil && client.Self.Channel != nil {
+				client.Self.Channel.Send(msg, false)
+			}
+		})
+	}()
+
+	select {
+	case <-done:
+		b.Logger.Debug("BRIDGE", fmt.Sprintf("Sent %s to Mumble", what))
+	case <-time.After(2 * time.Second):
+		b.Logger.Warn("BRIDGE", fmt.Sprintf("Timeout sending %s to Mumble", what))
+	}
+}
+
+// SetAudioPaused stops (true) or resumes (false) audio forwarding in both
+// directions without disconnecting. While paused the mixers keep draining
+// their input buffers, so no stale audio is played when forwarding resumes.
+// Connections, user tracking and text chat are unaffected.
+func (b *BridgeState) SetAudioPaused(paused bool) {
+	if b.audioPaused.Swap(paused) != paused {
+		if paused {
+			b.Logger.Info("BRIDGE", "Audio forwarding paused")
+		} else {
+			b.Logger.Info("BRIDGE", "Audio forwarding resumed")
 		}
 	}
+}
+
+// IsAudioPaused reports whether audio forwarding is currently paused.
+func (b *BridgeState) IsAudioPaused() bool {
+	return b.audioPaused.Load()
 }
 
 // stopConnectionManagers stops both connection managers
