@@ -76,6 +76,12 @@ type BridgeConfig struct {
 	ConnectSoundURL    string
 	DisconnectSoundURL string
 
+	// Audio quality limits, in bits per second. 0 keeps the defaults
+	// (Discord: Opus encoder default, ~51 kbps mono; Mumble: gumble default,
+	// ~32 kbps). Applied when the audio pipeline starts.
+	DiscordBitrate int
+	MumbleBitrate  int
+
 	// Logger for the bridge instance
 	Logger logger.Logger
 }
@@ -175,6 +181,7 @@ func NewBridgeInstanceWithContext(ctx context.Context, id string, config *Bridge
 			CID:                        config.DiscordCID,
 			DiscordStartStreamingCount: config.DiscordSendBuffer / 10,
 			DiscordTextMode:            config.DiscordTextMode,
+			DiscordBitrate:             config.DiscordBitrate,
 			DiscordCommand:             config.DiscordCommand,
 			ChatBridge:                 config.ChatBridge,
 			Version:                    config.Version,
@@ -197,6 +204,11 @@ func NewBridgeInstanceWithContext(ctx context.Context, id string, config *Bridge
 	inst.State.BridgeConfig.MumbleConfig.Username = config.MumbleUsername
 	inst.State.BridgeConfig.MumbleConfig.Password = config.MumblePassword
 	inst.State.BridgeConfig.MumbleConfig.AudioInterval = time.Millisecond * 10
+	if config.MumbleBitrate > 0 {
+		inst.State.BridgeConfig.MumbleConfig.AudioDataBytes = mumbleAudioDataBytes(config.MumbleBitrate, inst.State.BridgeConfig.MumbleConfig.AudioInterval)
+		bridgeLogger.Info("BRIDGE_INIT", fmt.Sprintf("Mumble audio limited to %d bit/s (%d bytes per frame)",
+			config.MumbleBitrate, inst.State.BridgeConfig.MumbleConfig.AudioDataBytes))
+	}
 	if config.MumbleBotFlag {
 		inst.State.BridgeConfig.MumbleConfig.ClientType = 1 // BOT — tells Mumble server to exclude from user count
 	}
@@ -240,6 +252,20 @@ func NewBridgeInstanceWithContext(ctx context.Context, id string, config *Bridge
 	bridgeLogger.Info("BRIDGE_INIT", "Bridge instance created successfully")
 
 	return inst, nil
+}
+
+// minMumbleAudioDataBytes keeps the Mumble Opus frame budget usable (~8 kbps at 10 ms).
+const minMumbleAudioDataBytes = 10
+
+// mumbleAudioDataBytes converts a target bitrate into gumble's per-frame Opus
+// byte budget for the given frame interval.
+func mumbleAudioDataBytes(bitrate int, interval time.Duration) int {
+	n := int(int64(bitrate) * interval.Milliseconds() / 8000)
+	if n < minMumbleAudioDataBytes {
+		n = minMumbleAudioDataBytes
+	}
+
+	return n
 }
 
 // setupMumbleListeners sets up the Mumble event listeners
@@ -521,6 +547,49 @@ func (b *BridgeInstance) GetStatus() map[string]interface{} {
 		"discordCID":    b.config.DiscordCID,
 		"stopped":       b.stopped,
 	}
+}
+
+// ErrBridgeStopped is returned by SendChatMessage after Stop has been called.
+var ErrBridgeStopped = errors.New("bridge is stopped")
+
+// ErrBridgeNotConnected is returned by SendChatMessage while the bridge is not
+// connected to both Discord and Mumble.
+var ErrBridgeNotConnected = errors.New("bridge is not connected")
+
+// SendChatMessage posts a notice from the bridge to both sides: the Discord
+// voice channel's text chat (or DMs, per DiscordTextMode) and the bridge's
+// Mumble channel (unless MumbleDisableText). It blocks for up to ~2s while the
+// Mumble send completes. Callers should rate-limit repeated messages.
+func (b *BridgeInstance) SendChatMessage(msg string) error {
+	b.mu.Lock()
+	stopped := b.stopped
+	b.mu.Unlock()
+	if stopped {
+		return ErrBridgeStopped
+	}
+
+	b.State.BridgeMutex.Lock()
+	connected := b.State.Connected
+	b.State.BridgeMutex.Unlock()
+	if !connected {
+		return ErrBridgeNotConnected
+	}
+
+	b.State.SendAnnouncement(msg)
+
+	return nil
+}
+
+// SetAudioPaused pauses (true) or resumes (false) audio forwarding in both
+// directions while staying connected. User tracking, events and text chat
+// keep working. The setting persists across reconnects until changed.
+func (b *BridgeInstance) SetAudioPaused(paused bool) {
+	b.State.SetAudioPaused(paused)
+}
+
+// IsAudioPaused reports whether audio forwarding is paused.
+func (b *BridgeInstance) IsAudioPaused() bool {
+	return b.State.IsAudioPaused()
 }
 
 // GetDetailedStatus returns comprehensive bridge status information
