@@ -1,4 +1,4 @@
-FROM golang:1.27.3 AS builder
+FROM golang:1.27.5 AS builder
 
 RUN apt-get update && apt-get install -y \
     cmake g++ pkg-config git unzip \
